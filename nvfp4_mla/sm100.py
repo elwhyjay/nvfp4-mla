@@ -1643,6 +1643,8 @@ class DecodeV3(DecodeV2):
     one barrier with an OR reduction tells all four warps; on the other tiles P uses the running maximum as it is.
 
     v3.2: 32 heads per CTA (n = 32) when the head count allows, so the cache is read and converted once per 32 heads.
+
+    v3.6: the 3 RoPE query terms stacked along N (one MMA of N = 3n per K-step), term t into score term t's columns.
     """
 
     def __init__(self, n: int, page_size: int, terms: int, stub: str = ""):
@@ -1654,8 +1656,10 @@ class DecodeV3(DecodeV2):
             self.regs = {0: 128, 1: 128, 2: 152, 3: 104}
             # 3 derived buffers: the scale layouts of tile j wait for tile j - 3 instead of j - 2, out of the loop through
             # the conversion. Not with 32 heads: with 3 raw stages the scale warps could publish tile it + 3 into tile
-            # it's stage before the softmax has waited on it (the parity of its full barrier would alias).
-            self.nd = 3
+            # it's stage before the softmax has waited on it (the parity of its full barrier would alias). Nor with 4
+            # query terms: shared memory.
+            if terms <= 3:
+                self.nd = 3
 
     @cute.jit
     def __call__(self, q4: cute.Tensor, qsf: cute.Tensor, qg: cute.Tensor, qpe8: cute.Tensor, qpe_e: cute.Tensor,
@@ -1666,7 +1670,7 @@ class DecodeV3(DecodeV2):
         nq = self.terms * n
         mma_qk = cute.make_tiled_mma(tcgen05.MmaMXF4NVF4Op(Float8E4M3FN, (TILE, nq, 64), tcgen05.CtaGroup.ONE,
                                                            tcgen05.OperandSource.SMEM))
-        mma_pe = cute.make_tiled_mma(tcgen05.MmaMXF8F6F4Op(Float8E4M3FN, Float8E4M3FN, (TILE, n, 32),
+        mma_pe = cute.make_tiled_mma(tcgen05.MmaMXF8F6F4Op(Float8E4M3FN, Float8E4M3FN, (TILE, 3 * n, 32),
                                                            tcgen05.CtaGroup.ONE, tcgen05.OperandSource.SMEM,
                                                            OperandMajorMode.K, OperandMajorMode.K))
         mma_vp = sm100_utils.make_trivial_tiled_mma(Float8E4M3FN, Float8E4M3FN, OperandMajorMode.K, OperandMajorMode.MN,
@@ -1685,13 +1689,13 @@ class DecodeV3(DecodeV2):
             op, flat(kpe, KPE), cute.make_composed_layout(cute.make_swizzle(2, 4, 3), 0, rowl(KPE)), (bx, KPE))
         # the RoPE scale factors as one 128-channel chunk (4 per row; K-steps 0, 1 used): a 64-channel tiler does not
         # divide the scale-factor atom
-        tiler_pe = (TILE, n, 4 * 32)
+        tiler_pe = (TILE, 3 * n, 4 * 32)
         self.kernel(q4, qsf, qg, qpe8, qpe_e, page_table, kv_lens, out, o_part, lse_part, chunk, scale_log2, out_scale,
                     tma_k, mTK, tma_sf, mTSf, tma_pe, mTPe, mma_qk, mma_pe, mma_vp, mma_sn,
                     cute.tile_to_shape(atom4, (TILE, CKV, st), order=(0, 1, 2)),
                     cute.tile_to_shape(atom4, (nq, CKV), order=(0, 1)),
                     cute.tile_to_shape(atom_pe, (TILE, KPE, st), order=(0, 1, 2)),
-                    cute.tile_to_shape(atom_pe, (n, KPE, 3), order=(0, 1, 2)),
+                    cute.tile_to_shape(atom_pe, (3 * n, KPE), order=(0, 1)),
                     sm100_utils.make_smem_layout_b(mma_vp, (TILE, n, TILE), Float8E4M3FN, self.np),
                     sm100_utils.make_smem_layout_b(mma_vp, (TILE, n, TILE), Float8E4M3FN, 1),
                     bsl.make_smem_layout_sfa(mma_qk, (TILE, nq, CKV), SF_VEC, self.nd),
@@ -1702,21 +1706,22 @@ class DecodeV3(DecodeV2):
 
     def views(self, mma_qk, mma_pe, mma_vp, mma_sn, lsfa, lsfb, lsfa_pe, lsfb_pe, lp1, tmem_ptr, sK4, sQ4, sKpe, sQpe,
               sP, sSFA, sSFB, sSFApe, sSFBpe, sG, wt):
-        """As DecodeV2.views, for v3's operands. TMEM: S (terms x n columns, RoPE added to the first n), O^T (4 x n),
-        the scale factors (latent, then RoPE); V^T in columns 384-511."""
+        """As DecodeV2.views, for v3's operands. TMEM: S (max(terms, 3) x n columns, RoPE term t added to group t),
+        O^T (4 x n), the scale factors (latent, then RoPE); V^T in columns 384-511."""
         n, nq = self.n, self.terms * self.n
         thr_qk, thr_pe, thr_vp = mma_qk.get_slice(0), mma_pe.get_slice(0), mma_vp.get_slice(0)
         tCrK4 = mma_qk.make_fragment_A(thr_qk.partition_A(sK4))  # (MMA, 1, 8, stages)
         tCrQ4 = mma_qk.make_fragment_B(thr_qk.partition_B(sQ4))  # (MMA, 1, 8)
         tCrKpe = mma_pe.make_fragment_A(thr_pe.partition_A(sKpe))  # (MMA, 1, 2, stages)
-        tCrQpe = mma_pe.make_fragment_B(thr_pe.partition_B(sQpe))  # (MMA, 1, 2, query RoPE terms)
+        tCrQpe = mma_pe.make_fragment_B(thr_pe.partition_B(sQpe))  # (MMA, 1, 2): the 3 terms as 3n rows
         tCrP = mma_vp.make_fragment_B(sP)  # (MMA, 1, 4, P buffers)
 
         s_shape = mma_vp.partition_shape_C((TILE, n, 1))
         s_layout = mma_vp.make_fragment_C(s_shape).layout
         tCtSn = cute.make_tensor(tmem_ptr, mma_sn.make_fragment_C(mma_sn.partition_shape_C((TILE, nq, 1))).layout)
         tCtSp = cute.make_tensor(tmem_ptr, s_layout)  # the first n columns of S
-        col_n = tcgen05.find_tmem_tensor_col_offset(tCtSn)
+        tCtSr = cute.make_tensor(tmem_ptr, mma_pe.make_fragment_C(mma_pe.partition_shape_C((TILE, 3 * n, 1))).layout)
+        col_n = max(tcgen05.find_tmem_tensor_col_offset(tCtSn), tcgen05.find_tmem_tensor_col_offset(tCtSr))
         col = tcgen05.find_tmem_tensor_col_offset(tCtSp)
         tCtO = cute.make_tensor(tmem_ptr + col_n, mma_vp.make_fragment_C(mma_vp.partition_shape_C((TILE, n, 4))).layout)
         col_sf = col_n + tcgen05.find_tmem_tensor_col_offset(tCtO)
@@ -1730,8 +1735,8 @@ class DecodeV3(DecodeV2):
         e8m0 = cutlass.Float8E8M0FNU
         tCtSFA, c = sf_tmem(col_sf, mma_qk, lsfa, (TILE, n, CKV), SF_VEC, Float8E4M3FN, True)
         tCtSFB, c = sf_tmem(c, mma_qk, lsfb, (TILE, n, CKV), SF_VEC, Float8E4M3FN, False)
-        tCtSFApe, c = sf_tmem(c, mma_pe, lsfa_pe, (TILE, n, 4 * 32), 32, e8m0, True)
-        tCtSFBpe, c = sf_tmem(c, mma_pe, lsfb_pe, (TILE, n, 4 * 32), 32, e8m0, False)
+        tCtSFApe, c = sf_tmem(c, mma_pe, lsfa_pe, (TILE, 3 * n, 4 * 32), 32, e8m0, True)
+        tCtSFBpe, c = sf_tmem(c, mma_pe, lsfb_pe, (TILE, 3 * n, 4 * 32), 32, e8m0, False)
         tAtV = cute.make_tensor(cute.recast_ptr(tmem_ptr + self.vbase, dtype=Float8E4M3FN),
                                 thr_vp.make_fragment_A(mma_vp.partition_shape_A((TILE, TILE, 4))).layout)
 
@@ -1755,7 +1760,8 @@ class DecodeV3(DecodeV2):
         st_o = tcgen05.make_tmem_copy(cute.make_copy_atom(tcgen05.St32x32bOp(rep), Float32), tCtO[None, None, None, 0])
         thr_ld = ld_s.get_slice(wt)
         thr_st = st_o.get_slice(wt)
-        tStSn = [thr_ld.partition_S(cute.make_tensor(tmem_ptr + t * col, s_layout)) for t in range(self.terms)]
+        tStSn = [thr_ld.partition_S(cute.make_tensor(tmem_ptr + t * col, s_layout))
+                 for t in range(max(self.terms, 3))]
         tSsP = [thr_ld.partition_D(x) for x in tCsP]
         tStO = thr_ld.partition_S(tCtO)
         tOtO = thr_st.partition_D(tCtO)
@@ -1863,7 +1869,7 @@ class DecodeV3(DecodeV2):
         for i in cutlass.range(tidx, n * 3 * (KPE // 16), 512):
             r, t, c = i // (3 * (KPE // 16)), (i // (KPE // 16)) % 3, i % (KPE // 16)
             w = ld_v4(addr_of(mQp8) + ((Int64(b * mQp8.shape[1] + h0 + r) * 3 + t) * KPE + 16 * c))
-            store8(cute.local_tile(sQpe[None, None, t], (1, 16), (r, c)), w[0], w[1], w[2], w[3])
+            store8(cute.local_tile(sQpe, (1, 16), (t * n + r, c)), w[0], w[1], w[2], w[3])
         # RoPE scale factors, one 512-byte chunk each: word i holds the 4 of row (i / 4) + 32 (i % 4). The cache's are 1
         # (UE8M0 0x7F), the query's 2^e of its head.
         if tidx < 128:
@@ -1872,8 +1878,8 @@ class DecodeV3(DecodeV2):
             sfb_pe_w = cute.make_tensor(cute.recast_ptr(sSFBpe.iterator, dtype=Uint32), cute.make_layout(128))
             sfa_pe_w[tidx] = Uint32(0x7F7F7F7F)
             e = Uint32(0)
-            if hd < n:
-                e = Uint32(mQe[b, h0 + hd]) * Uint32(0x01010101)
+            if hd < 3 * n:
+                e = Uint32(mQe[b, h0 + hd % n]) * Uint32(0x01010101)
             sfb_pe_w[tidx] = e
         if tidx < n:
             sG[tidx] = mQg[b, h0 + tidx]
@@ -1958,7 +1964,7 @@ class DecodeV3(DecodeV2):
             # ---- MMA: iteration it issues QK(it), then PV(it - 1)
             v = self.views(*VA)
             tCrK4, tCrQ4, tCrKpe, tCrQpe, tCrP = v["tCrK4"], v["tCrQ4"], v["tCrKpe"], v["tCrQpe"], v["tCrP"]
-            tCtSn, tCtSp, tCtO, tCtSFA, tCtSFB, tAtV = (v["tCtSn"], v["tCtSp"], v["tCtO"], v["tCtSFA"], v["tCtSFB"],
+            tCtSn, tCtSr, tCtO, tCtSFA, tCtSFB, tAtV = (v["tCtSn"], v["tCtSr"], v["tCtO"], v["tCtSFA"], v["tCtSFB"],
                                                         v["tAtV"])
             tCtSFApe, tCtSFBpe = v["tCtSFApe"], v["tCtSFBpe"]
             cp_sfa, sfa_src, sfa_dst = v["sfa"]
@@ -1970,20 +1976,24 @@ class DecodeV3(DecodeV2):
                     hk = kvm_c.wait_and_advance()
                     hs = s_p.acquire_and_advance()
                     cute.copy(cp_sfa, sfa_src[None, None, None, None, it % nd], sfa_dst)
-                    mma_qk.set(tcgen05.Field.ACCUMULATE, False)
-                    for k in cutlass.range_constexpr(0 if "qk" in self.stub else CKV // 64):
-                        mma_qk.set(tcgen05.Field.SFA, tCtSFA[None, None, k].iterator)
-                        mma_qk.set(tcgen05.Field.SFB, tCtSFB[None, None, k].iterator)
-                        cute.gemm(mma_qk, tCtSn[None, None, None, 0], tCrK4[None, None, k, hk.index],
-                                  tCrQ4[None, None, k], tCtSn[None, None, None, 0])
-                        mma_qk.set(tcgen05.Field.ACCUMULATE, True)
-                    mma_pe.set(tcgen05.Field.ACCUMULATE, True)  # onto the first term's latent score
-                    for t in cutlass.range_constexpr(3):
-                        for k in cutlass.range_constexpr(KPE // 32):
-                            mma_pe.set(tcgen05.Field.SFA, tCtSFApe[None, None, k].iterator)
-                            mma_pe.set(tcgen05.Field.SFB, tCtSFBpe[None, None, k].iterator)
-                            cute.gemm(mma_pe, tCtSp[None, None, None, 0], tCrKpe[None, None, k, hk.index],
-                                      tCrQpe[None, None, k, t], tCtSp[None, None, None, 0])
+                    # the wider of QK (terms x n columns) and RoPE (3n) writes first, the other accumulates
+                    for g in cutlass.range_constexpr(2):
+                        if cutlass.const_expr((g == 0) == (terms >= 3)):
+                            mma_qk.set(tcgen05.Field.ACCUMULATE, g == 1)
+                            for k in cutlass.range_constexpr(0 if "qk" in self.stub else CKV // 64):
+                                mma_qk.set(tcgen05.Field.SFA, tCtSFA[None, None, k].iterator)
+                                mma_qk.set(tcgen05.Field.SFB, tCtSFB[None, None, k].iterator)
+                                cute.gemm(mma_qk, tCtSn[None, None, None, 0], tCrK4[None, None, k, hk.index],
+                                          tCrQ4[None, None, k], tCtSn[None, None, None, 0])
+                                mma_qk.set(tcgen05.Field.ACCUMULATE, True)
+                        else:
+                            mma_pe.set(tcgen05.Field.ACCUMULATE, g == 1)
+                            for k in cutlass.range_constexpr(KPE // 32):
+                                mma_pe.set(tcgen05.Field.SFA, tCtSFApe[None, None, k].iterator)
+                                mma_pe.set(tcgen05.Field.SFB, tCtSFBpe[None, None, k].iterator)
+                                cute.gemm(mma_pe, tCtSr[None, None, None, 0], tCrKpe[None, None, k, hk.index],
+                                          tCrQpe[None, None, k], tCtSr[None, None, None, 0])
+                                mma_pe.set(tcgen05.Field.ACCUMULATE, True)
                     hs.commit()
                     hk.release()
                 if it > 0:
@@ -2021,7 +2031,7 @@ class DecodeV3(DecodeV2):
                 sS = cute.make_rmem_tensor(frag, Float32)
                 sR = cute.make_rmem_tensor(frag, Float32)
                 cute.copy(ld_s, tStSn[0][None, None, None, None, 0], sS)
-                for t in cutlass.range_constexpr(1, terms):
+                for t in cutlass.range_constexpr(1, max(terms, 3)):
                     cute.copy(ld_s, tStSn[t][None, None, None, None, 0], sR)
                     for i in cutlass.range_constexpr(n):
                         sS[i] = sS[i] + sR[i]

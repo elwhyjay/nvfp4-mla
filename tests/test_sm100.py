@@ -58,6 +58,14 @@ def test_v2(kv_lens, page_size, heads, splits, scales):
     assert rel_l2(out, c.reference()) < 3e-3
 
 
+@pytest.mark.parametrize("terms", [2, 4])
+@pytest.mark.parametrize("kv_lens", [[5000, 300], [20000, 30000]])  # 16 and 32 heads per CTA
+def test_terms(kv_lens, terms):
+    """v3 with 2 or 4 query terms (3 by default): with 2 the RoPE MMA writes the scores first, with 4 QK does."""
+    c = RandomCache(kv_lens, 32, 128, *CALIBRATED)
+    check(c, sm100.decode(*c.args(), terms=terms), 32, unquantized=False)
+
+
 @pytest.mark.parametrize("page_size", [1, 16, 64, 128])
 def test_lengths(page_size):
     """Every length around the 128-token tile and the stage ring, two requests per call (the tiling, so against

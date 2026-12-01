@@ -2422,3 +2422,161 @@ Cake's 1.4-1.7x); with smaller batches Cake still leads by 1.1-1.4x, and at 128 
 changes, the third derived buffer alone gains 3.6%; the word stores alone lose 6% (the faster scale warps only expose
 the loop through the conversion) and add 2% once that loop has the slack of the third buffer. Moving scale work onto
 the convert warps (V3.3, V3.3b) lost in every form.
+
+### V3.5 hypothesis: two V buffers and two S buffers in the free tensor memory
+
+Since V became E4M3 it takes 128 TMEM columns, and v3 still has one V buffer (in two 64-token halves) and one score
+buffer. At 16 heads the kernel uses 184 columns besides V (S 48, O 64, the cache's and the query's scale factors 32 +
+32, RoPE scale factors 4 + 4), so 200 of the 512 are unused; at 32 heads 88. The loop that every profile has shown
+runs through these single buffers: the conversion of tile j + 1 waits for PV(j) to release V (31-45% of the convert
+warps' samples), and QK(j + 1) waits for the softmax to read S(j) (the softmax waits for S 37-51% of its samples).
+
+At 16 heads: V in 2 tile buffers (4 halves, columns 256-511) and S in 2 buffers (+48 columns): 232 + 256 = 488
+columns. The conversion of tile j + 1 then waits for PV(j - 1), QK(j + 1) for the softmax to read S(j - 1). The
+softmax's ordering for k (its wait on the stage's full barrier) would then alias: the scale warps could publish tile
+it + 4 into tile it's stage before the softmax has waited, as nd = 3 did at 32 heads. k gets its own 8 barriers, one
+per slot. 32 heads stay as they are for now (their 88 free columns fit a third V half, which needs a V layout with
+contiguous halves).
+
+Predictions (one process against V3.4): H=16 B64 64K 0.26-0.28 ms (0.309), H=16 B16 64K 5-10% faster; the convert
+warps' wait for PV and the softmax's wait for S each under 15% of their samples; H=128 within 2% of V3.4.
+
+### V3.5 result: the V loop opens, and the 16-head kernel gets slower
+
+Correct (the same error). One process, ms:
+
+| shape | V3.4 | V3.5 | Cake |
+|---|---|---|---|
+| H=16 B64 64K | 0.309 | 0.336 | 0.319 |
+| H=16 B16 64K | 0.096 | 0.099 | 0.087 |
+| H=16 B64 16K | 0.106 | 0.110 | 0.092 |
+| H=128 B16 / B64 64K | 0.380 / 1.384 | 0.381 / 1.380 | 0.306 / 0.549 |
+
+The prediction (0.26-0.28 ms) fails: +9% at H=16 B64 64K. The V loop does open: the convert warps wait for PV 4.8% of
+their samples (31-45% before). But they now run without pause, 84% busy with 22% of their samples ready and not
+selected, and the scale warps in the same sub-partitions (warps 14 and 15 share sub-partitions 2 and 3 with convert
+warps 2, 3, 6, 7 and softmax warps 10, 11) are back at 92% busy, 24% not selected; the MMA warp waits for their tiles
+32%. In V3.4 the convert warps' wait for PV was, in effect, issue slots left to the scale warps. The binding resource
+at 16 heads is the issue bandwidth of the sub-partitions the scale warps share, not a hand-off between buffers.
+
+Next, the two halves of V3.5 apart (one process): V3.4, two S buffers only, two V buffers only, both. Prediction:
+two S buffers alone at or below V3.4 (QK may run a tile ahead; the convert warps keep their pace), two V buffers alone
+slower like V3.5.
+
+### V3.5 split result: neither half helps
+
+Correct in all four (the same error). One process, ms:
+
+| shape | V3.4 | 2 S buffers | 2 V buffers | both (V3.5) |
+|---|---|---|---|---|
+| H=16 B64 64K | 0.310 | 0.313 | 0.333 | 0.335 |
+| H=16 B16 64K | 0.0956 | 0.0962 | 0.0975 | 0.0981 |
+| H=16 B64 16K | 0.104 | 0.105 | 0.108 | 0.109 |
+| H=16 B4 64K | 0.0433 | 0.0436 | 0.0435 | 0.0433 |
+
+The second V buffer alone costs what V3.5 costs (+7% at batch 64), as predicted. The second S buffer alone does not
+gain either: +0.6-1.1%, against the prediction of "at or below V3.4". Neither goes into the code; at 16 heads the
+kernel stays V3.4.
+
+### More V slots at 32 heads: the upper bound first
+
+At 32 heads the picture differs from 16. In the V3.2 profile (H=128 B16 64K) no role is saturated: the softmax is
+78% busy (18% waiting for S), the convert warps 64% (31% waiting for PV to release V), the MMA warp 52%, and the tile
+period (1.65 us) is the latency of the loop P(j) -> PV(j) -> V free -> convert(j + 1) -> stage free -> scale layouts
+-> QK -> S. The 88 free columns fit a third 64-token half of V (488 of 512), so the conversion could run half a tile
+ahead of PV. That needs a V layout with contiguous halves (now each 32-column chunk holds both halves) and PV
+addressed per half.
+
+Before that change, a stub bounds it: 2 full V tile buffers, the second over O's columns (results wrong; nothing in
+the control flow reads O), with V3.5's barriers. The conversion of tile j + 1 then waits for PV(j - 1); three halves
+would sit between this and V3.4.
+
+Prediction (one process against V3.4): H=128 B16 64K 5-15% faster (0.32-0.36 ms against 0.380). The softmax's work,
+about 1.3 us of the 1.65 us tile, becomes the floor (-21%), less the issue slots the convert warps, no longer paused,
+take from the softmax warps in the same sub-partitions (as at 16 heads). If the stub gains less than 3%, the 3-half
+layout is not worth its change.
+
+### Result: the upper bound is a loss
+
+Tests pass (V3.4); the stub's output is wrong as intended (NaN at 32 heads, V3.4's error at 16 heads). One process, ms:
+
+| shape | V3.4 | 2 V buffers (stub) |
+|---|---|---|
+| H=128 B16 64K | 0.377 | 0.390 (+3.4%) |
+| H=128 B64 64K | 1.385 | 1.449 (+4.6%) |
+| H=128 B64 8K | 0.212 | 0.220 (+3.7%) |
+| H=32 B64 64K | 0.389 | 0.394 (+1.1%) |
+
+The prediction (5-15% faster) fails. One confound remains: the stub's second buffer lies on O's columns, so PV reads
+A from the columns it accumulates into, and the tensor pipe may serialize that. With 1 query term S takes 32 columns
+and V3.5's code fits 2 V buffers at 32 heads without overlap (S 32, O 128, scale factors 72, V 256-511), with correct
+output. Prediction: there V x2 is within 3% of V3.4 at every shape, as at 16 heads; a gain of 3% or more would put
+the stub's loss on the overlap and bring the 3-half layout back.
+
+1 query term is not supported (the query split takes 2-4 terms), and with 2 terms two V buffers need 520 columns. A
+control instead: V3.4 with its one V buffer on O's columns (every PV reads A where it accumulates), in the same
+process as V3.4 and the stub. Prediction: the control within 1% of V3.4, so the overlap costs nothing and the stub's
+loss is the second buffer's.
+
+### Result: the overlap costs nothing; more V slots do not help at 32 heads either
+
+| shape | V3.4 | control (V over O) | 2 V buffers (stub) |
+|---|---|---|---|
+| H=128 B16 64K | 0.377 | 0.379 | 0.391 |
+| H=128 B64 64K | 1.385 | 1.391 | 1.445 |
+| H=128 B64 8K | 0.213 | 0.214 | 0.220 |
+| H=32 B64 64K | 0.388 | 0.389 | 0.394 |
+
+The control is within 0.4% of V3.4, as predicted, so the stub's loss (3-4% at 128 heads against the control) is the
+second buffer's. Letting the conversion run a full tile ahead of PV makes 32 heads slower, so half a tile (the 3-half
+layout) is not worth its change. The stub was not profiled; at 16 heads the cause was the convert warps taking issue
+slots once they no longer wait, and the 32-head loss has the same sign.
+
+So the free tensor memory does not buy speed at either head count: the convert warps' wait for PV is slack the other
+roles use, not a link that sets the period. V3.4 stays as it is.
+
+### V3.6 hypothesis: the 3 RoPE query terms stacked along N
+
+The RoPE MMA is `kind::mxf8f6f4` with N = n: 3 terms x 2 K-steps = 6 MMAs per tile, all into the first term's n
+score columns. The probe above puts N = 32 at 40% of the FP8 peak (1781 TFLOPS); at H=128 B64 64K the RoPE MMAs alone
+are 0.116 ms of the 0.457 ms floor at this kernel's shapes. The softmax adds the score terms anyway (S0 + S1 + S2,
+then x g), so RoPE term t can go into score term t's columns: B = the 3 terms stacked as 3n rows (sQpe's bytes are
+already in that order), N = 3n, 2 MMAs per tile. The RoPE scale factors of the query are one 128-row chunk already
+(3n <= 96 rows fit), each row the 2^e of its head. No extra shared or tensor memory; the result changes only in the
+order of the fp32 additions.
+
+With 2 query terms S has 2n columns: there the RoPE MMA (3n columns) writes first and QK accumulates onto its first
+2n, and the softmax adds 3 groups (S takes 3n columns, as with 3 terms). With 3 or 4 terms QK writes first, as now.
+
+Predictions: `mxf8f6f4` at N = 96 near the FP4 kind's share at that N, 78-90% of the FP8 peak (3500-4000 TFLOPS).
+One process against V3.4: H=128 B16 and B64 64K 2-5% faster (at 32 heads the RoPE MMAs take about 0.13 us of a 1.47
+us tile and drop to about 0.06; QK -> S is in the 32-head loop); H=16 within 1% (the scale warps set the period); the
+error the same to 4 digits.
+
+### V3.6 result: 2-4% faster at both head counts
+
+Tests pass, now with 2 and 4 query terms at 16 and 32 heads. The error is the same to 4 digits for 2, 3 and 4 terms
+(2 terms at 32 heads: 0.01576 against 0.01575). 4 terms at 16 heads had not run since V3.4: the third derived buffer
+took shared memory past the limit (236352 of 232448 bytes). With 4 terms the kernel now keeps 2.
+
+MMA rates in the same run (`benchmarks/tcgen05_peaks.py`): `mxf8f6f4` at N = 96 3806 TFLOPS, 85% of the FP8 peak
+(N = 32: 1755, 39%; N = 48: 2419, 54%), as predicted. One process, ms:
+
+| shape | V3.4 | V3.6 | Cake |
+|---|---|---|---|
+| H=16 B64 64K | 0.310 | **0.304** (-2.2%) | 0.321 |
+| H=16 B16 64K | 0.0962 | 0.0950 (-1.2%) | 0.0868 |
+| H=16 B64 16K | 0.106 | 0.104 (-1.8%) | 0.092 |
+| H=16 B1 / B4 64K | 0.0284 / 0.0430 | 0.0281 / 0.0427 | 0.0213 / 0.0336 |
+| H=128 B16 64K | 0.383 | **0.370** (-3.3%) | 0.302 |
+| H=128 B64 64K | 1.391 | **1.337** (-3.9%) | 0.549 |
+| H=128 B64 8K | 0.213 | 0.207 (-3.1%) | 0.084 |
+| H=128 B4 16K | 0.0498 | 0.0489 (-1.8%) | 0.0451 |
+
+At 128 heads 3-4% at the large shapes, within the prediction (2-5%). At 16 heads 1.2-2.2% at batch 16 and 64, more
+than the predicted 1% at most: the MMA warp issues 2 RoPE MMAs per tile instead of 6, and QK and RoPE end earlier;
+which of the two counts at 16 heads was not measured. At this kernel's shapes the tensor floor at H=128 B64 64K
+drops from 0.457 to 0.395 ms (RoPE from 0.116 to 0.054 ms). V3.6 is the default.
+
+In the B200 sweep for the README (all providers, one run): H=16 B64 64K 0.302 ms against Cake's 0.322 (67% of the
+achievable DRAM bandwidth, Cake 63%); H=128 B64 64K 1.359 against 0.544.

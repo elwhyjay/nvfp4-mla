@@ -157,6 +157,8 @@ if __name__ == "__main__":
                                    ("mxf4nvf4", 64, False, "QK, 2 terms x 32 heads"),
                                    ("mxf4nvf4", 32, False, "QK, 1 term x 32 heads"),
                                    ("mxf8f6f4", 32, False, "RoPE, 32 heads (block-scaled FP8)"),
+                                   ("mxf8f6f4", 96, False, "RoPE, 3 terms x 32 heads along N"),
+                                   ("mxf8f6f4", 48, False, "RoPE, 3 terms x 16 heads along N"),
                                    ("f8f6f4", 256, False, "FP8 peak shape"),
                                    ("f8f6f4", 32, True, "PV, 32 heads, A (V) in tensor memory")]:
         tf = rate(kind, n, a_tmem)
