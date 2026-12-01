@@ -1057,46 +1057,46 @@ z
 " style="stroke: #fcfcfb; stroke-width: 1.5; stroke-linejoin: miter"/>
     </defs>
     <g clip-path="url(#p4dbf188ddd)">
-     <use xlink:href="#m59c77d509e" x="501.390343" y="83.171625" style="fill: #eb6834; stroke: #fcfcfb; stroke-width: 1.5; stroke-linejoin: miter"/>
+     <use xlink:href="#m59c77d509e" x="501.390343" y="82.885534" style="fill: #eb6834; stroke: #fcfcfb; stroke-width: 1.5; stroke-linejoin: miter"/>
     </g>
    </g>
    <g id="text_31">
     <g id="patch_10">
-     <path d="M 411.114172 92.869125 
-L 494.140343 92.869125 
-L 494.140343 73.474125 
-L 411.114172 73.474125 
+     <path d="M 411.114172 92.583034 
+L 494.140343 92.583034 
+L 494.140343 73.188034 
+L 411.114172 73.188034 
 z
 " style="fill: #fcfcfb"/>
     </g>
-    <text style="font-size: 7.5px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #52514e" transform="translate(411.864172 81.469125)">FlashInfer Cake (NVFP4)</text>
-    <text style="font-size: 7.5px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #52514e" transform="translate(475.136047 90.416625)">H=16</text>
+    <text style="font-size: 7.5px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #52514e" transform="translate(411.864172 81.183034)">FlashInfer Cake (NVFP4)</text>
+    <text style="font-size: 7.5px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #52514e" transform="translate(475.136047 90.130534)">H=16</text>
    </g>
    <g id="line2d_129">
     <g clip-path="url(#p4dbf188ddd)">
-     <use xlink:href="#m59c77d509e" x="603.150622" y="35.653232" style="fill: #eb6834; stroke: #fcfcfb; stroke-width: 1.5; stroke-linejoin: miter"/>
+     <use xlink:href="#m59c77d509e" x="603.150622" y="35.510583" style="fill: #eb6834; stroke: #fcfcfb; stroke-width: 1.5; stroke-linejoin: miter"/>
     </g>
    </g>
    <g id="text_32">
     <g id="patch_11">
-     <path d="M 609.400622 45.350732 
-L 692.426794 45.350732 
-L 692.426794 25.955732 
-L 609.400622 25.955732 
+     <path d="M 609.400622 45.208083 
+L 692.426794 45.208083 
+L 692.426794 25.813083 
+L 609.400622 25.813083 
 z
 " style="fill: #fcfcfb"/>
     </g>
-    <text style="font-size: 7.5px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #52514e" transform="translate(610.150622 33.950732)">FlashInfer Cake (NVFP4)</text>
-    <text style="font-size: 7.5px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #52514e" transform="translate(610.150622 42.898232)">H=128</text>
+    <text style="font-size: 7.5px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #52514e" transform="translate(610.150622 33.808083)">FlashInfer Cake (NVFP4)</text>
+    <text style="font-size: 7.5px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #52514e" transform="translate(610.150622 42.755583)">H=128</text>
    </g>
    <g id="text_33">
-    <text style="font-size: 8px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #0b0b0b" transform="translate(508.390343 90.869306)">tcgen05 v3</text>
-    <text style="font-size: 8px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #0b0b0b" transform="translate(508.390343 100.413306)">H=16, 67% of</text>
-    <text style="font-size: 8px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #0b0b0b" transform="translate(508.390343 109.957306)">DRAM roof</text>
+    <text style="font-size: 8px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #0b0b0b" transform="translate(508.390343 90.510915)">tcgen05 v3</text>
+    <text style="font-size: 8px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #0b0b0b" transform="translate(508.390343 100.054915)">H=16, 68% of</text>
+    <text style="font-size: 8px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #0b0b0b" transform="translate(508.390343 109.598915)">DRAM roof</text>
    </g>
    <g id="text_34">
-    <text style="font-size: 8px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #0b0b0b" transform="translate(610.150622 73.345503)">tcgen05 v3</text>
-    <text style="font-size: 8px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #0b0b0b" transform="translate(610.150622 82.889503)">H=128</text>
+    <text style="font-size: 8px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #0b0b0b" transform="translate(610.150622 71.728685)">tcgen05 v3</text>
+    <text style="font-size: 8px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; fill: #0b0b0b" transform="translate(610.150622 81.272685)">H=128</text>
    </g>
    <g id="text_35">
     <text style="font-weight: 700; font-size: 10px; font-family: 'Helvetica Neue', 'Helvetica', 'Arial', 'DejaVu Sans', sans-serif; text-anchor: start; fill: #0b0b0b" x="389.247018" y="19.47" transform="rotate(-0 389.247018 19.47)">B200</text>
@@ -1146,12 +1146,12 @@ z
 " style="stroke: #fcfcfb; stroke-width: 1.5"/>
     </defs>
     <g clip-path="url(#p4dbf188ddd)">
-     <use xlink:href="#me27772e909" x="501.390343" y="81.141306" style="fill: #eda100; stroke: #fcfcfb; stroke-width: 1.5"/>
+     <use xlink:href="#me27772e909" x="501.390343" y="80.782915" style="fill: #eda100; stroke: #fcfcfb; stroke-width: 1.5"/>
     </g>
    </g>
    <g id="line2d_133">
     <g clip-path="url(#p4dbf188ddd)">
-     <use xlink:href="#me27772e909" x="603.150622" y="63.617503" style="fill: #eda100; stroke: #fcfcfb; stroke-width: 1.5"/>
+     <use xlink:href="#me27772e909" x="603.150622" y="62.000685" style="fill: #eda100; stroke: #fcfcfb; stroke-width: 1.5"/>
     </g>
    </g>
   </g>

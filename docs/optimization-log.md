@@ -2580,3 +2580,108 @@ drops from 0.457 to 0.395 ms (RoPE from 0.116 to 0.054 ms). V3.6 is the default.
 
 In the B200 sweep for the README (all providers, one run): H=16 B64 64K 0.302 ms against Cake's 0.322 (67% of the
 achievable DRAM bandwidth, Cake 63%); H=128 B64 64K 1.359 against 0.544.
+
+### Hypothesis: the split count leaves 13.5% of the SMs idle at the large shapes
+
+The 16-head result above leaves three directions: fewer instructions in sub-partitions 2 and 3 (the scale warps'
+14 and 15 and the convert and softmax warps there), the scale work spread over all four, or something independent of
+issue slots. The split count is of the last kind. `decode` takes round(148 / CTAs per split) splits, and one CTA fills
+an SM (512 threads, about 230 KB of shared memory, all 512 TMEM columns):
+
+| shape | CTAs per split | splits | CTAs | waves |
+|---|---|---|---|---|
+| H=16 B64 64K | 64 | 2 | 128 | 0.86 |
+| H=128 B16 64K (32 heads per CTA) | 64 | 2 | 128 | 0.86 |
+| H=128 B64 64K | 256 | 1 | 256 | 1.73 |
+
+In units of one tile on one SM, the time is ceil(CTAs / 148) x tiles per CTA: 64 CTAs per split and 512 tiles per
+request give 256 at 2 splits, 227.6 at 9 (4 waves), 224 at 16 (7 waves) against 221.4 with every SM busy; 256 CTAs
+per split give 1024 at 1 split and 896 at 4 (7 waves). Each further wave adds a CTA's fixed cost (prologue, pipeline
+fill, epilogue; a few us) and the combine reads more partial outputs (at 9 splits 19 MB, at 4 splits with 128 heads
+67 MB: 3-9 us each way).
+
+Prediction (one process, `num_splits` forced): H=16 B64 64K and H=128 B16 64K 5-8% faster at 8-9 splits, H=128 B64
+64K 8-10% faster at 4.
+
+### Result: more splits cost more than the idle SMs
+
+Correct at every split count. One process, ms (default first):
+
+| shape | splits: ms |
+|---|---|
+| H=16 B64 64K | 2: **0.300**, 3: 0.401, 4: 0.315, 7: 0.367, 9: 0.314, 16: 0.347, 23: 0.385 |
+| H=128 B16 64K | 2: **0.364**, 3: 0.487, 4: 0.381, 7: 0.442, 9: 0.372, 16: 0.407, 23: 0.450 |
+| H=128 B64 64K | 1: 1.329, 2: 1.417, 3: 1.447, 4: **1.308**, 7: 1.443, 11: 1.525 |
+| H=16 B64 16K | 2: **0.103**, 3: 0.135, 4: 0.116, 7: 0.136, 9: 0.131, 16: 0.155 |
+| H=128 B64 16K | 1: **0.366**, 2: 0.455, 4: 0.460, 7: 0.542 |
+
+The prediction fails: only H=128 B64 64K gains, 1.5% at 4 splits. Each further wave costs more than the model
+allowed. At H=16 B64 64K, 4 splits have the same tile time per SM as 2 (2 waves of 128 tiles against 1 of 256) and
+take 15 us more; at 16K tokens the same step costs 13 us. So a CTA has about 13 us that do not overlap with work
+(starting the pipeline, the first tile's way through all roles, the epilogue), 4% of the 64K call. At 32 heads the
+two equations of 1 and 4 splits give about 25 us per wave, the combine included. The idle 13.5% of the SMs can only
+be had by CTAs that do not restart: persistent CTAs that keep the pipeline running across requests and chunks, with
+the epilogue of one overlapping the next. That is a larger change; the per-CTA fixed cost itself is the other target.
+
+### V3.7 hypothesis: fewer instructions in the softmax and the scale warps
+
+Two changes that leave the structure as it is and remove instructions from the warps that share sub-partitions 2 and
+3 (the scale warps 14 and 15, softmax warps 10 and 11, convert warps 2, 3, 6, 7):
+
+- Softmax (thread = token, one value per head): per head and tile it scaled the score by g, added the threshold to
+  the maximum, compared, subtracted the maximum, scaled by scale_log2, took exp2, added to l and multiplied by 2^k:
+  7 FP32 operations besides exp2. With g x scale_log2 stored once in the prologue and the maximum kept negated in
+  log2 units, the score minus the maximum is one FMA, the test compares it with 5 and exp2 takes it as it is (the
+  maximum's exchange also works on these differences): 4.
+- Scale warps (two tokens per thread): k (how many of 3 thresholds the token's largest block scale reaches) took
+  about 60 integer operations per token, 3 thresholds x 8 words. The 2^-k multiply converts all 32 scales to f16
+  anyway; converting first, a 15-step `max.f16x2` tree and 3 integer tests give k in about 25. And the SFA word
+  stores (4 words apart per token, consecutive tokens in consecutive lanes) hit 8 banks, 4 wavefronts per store; with
+  tokens 32 (l / 8) + 16 u + 8 q + l % 8 in lane l of warp 14 + u they hit 32. The 16-head word stores of the
+  conversion's scales then need the column swizzle g ^ 2 (b % 4) instead of g ^ 8 (b % 4) to stay conflict-free.
+
+Predictions (one process against V3.6): the error the same to 4 digits. The softmax change: H=128 B16 and B64 64K
+3-6% faster (at 32 heads the softmax's work is most of the tile's loop), H=16 0-2%. The scale-warp change on top:
+H=16 B64 64K 3-6% faster (their sub-partitions set the period there), H=128 within 1%.
+
+### V3.7 result: 1-2%, and the scale-warp change hurts 32 heads
+
+Tests pass; the error is the same to 5 digits in all three. One process, ms:
+
+| shape | V3.6 | softmax change | both changes |
+|---|---|---|---|
+| H=16 B64 64K | 0.3009 | 0.3000 | 0.2976 |
+| H=16 B16 64K | 0.0953 | 0.0952 | 0.0948 |
+| H=16 B64 16K | 0.1027 | 0.1027 | 0.1019 |
+| H=16 B4 64K | 0.0430 | 0.0430 | 0.0426 |
+| H=128 B16 64K | 0.3650 | 0.3586 | 0.3725 |
+| H=128 B64 64K | 1.3297 | 1.3072 | 1.3600 |
+| H=128 B64 8K | 0.2067 | 0.2027 | 0.2093 |
+| H=128 B4 16K | 0.0491 | 0.0477 | 0.0487 |
+
+Both predictions fail on the size. The softmax change gains 1.7-2.9% at 128 heads (predicted 3-6%) and nothing at
+16. The scale-warp change gains 0.4-0.9% at 16 heads (predicted 3-6%) and costs 4% at 32. At 32 heads the scale
+warps have 72 registers, and the 16 converted f16x2 words that the shared conversion keeps live likely spill there.
+Next, in one run: the f16 path for k at 16 heads only (32 heads keep the integer test, with the new token order).
+
+### V3.7 as kept: the f16 path for k at 16 heads only
+
+| shape | V3.6 | softmax change | V3.7 |
+|---|---|---|---|
+| H=16 B64 64K | 0.3005 | 0.2994 | **0.2971** (-1.1%) |
+| H=16 B16 64K | 0.0956 | 0.0954 | 0.0952 |
+| H=16 B64 16K | 0.1030 | 0.1028 | 0.1018 (-1.2%) |
+| H=16 B4 64K | 0.0424 | 0.0424 | 0.0416 (-1.9%) |
+| H=128 B16 64K | 0.3650 | 0.3585 | **0.3582** (-1.9%) |
+| H=128 B64 64K | 1.3274 | 1.3043 | **1.3055** (-1.6%) |
+| H=128 B64 8K | 0.2059 | 0.2024 | 0.2024 |
+| H=128 B4 16K | 0.0487 | 0.0475 | 0.0473 |
+
+With the integer test at 32 heads the scale-warp change is neutral there (the new token order alone costs nothing),
+so its 4% loss was the registers. In all, 1-2% at both head counts. Removing about 3 instructions per head and score
+from the softmax and about 35 per token from the scale warps is worth much less than their share of the
+instructions: at 16 heads the scale warps' issue slots are not the only limit, and at 32 heads the softmax's
+arithmetic is not most of its time (it also waits for S, loads S from tensor memory and stores P).
+
+In the B200 sweep for the README: H=16 B64 64K 0.298 ms against Cake's 0.319 (68% of the achievable DRAM bandwidth,
+Cake 63%); H=128 B64 64K 1.289 against 0.541 (2.4x; 27% of the 3-term floor against Cake's 37% of its own).

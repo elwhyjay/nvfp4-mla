@@ -169,6 +169,29 @@ def e4m3x4_mul(w: Uint32, f2: Uint32, *, loc=None, ip=None) -> Uint32:
 
 
 @dsl_user_op
+def e4m3x4_f16(w: Uint32, *, loc=None, ip=None):
+    """4 E4M3 -> 2 f16x2 (bytes 0-1, bytes 2-3), as e4m3x4_mul converts them."""
+    r = _asm(llvm.StructType.get_literal([T.i32()] * 2), [Uint32(w)],
+             "{\n.reg .b16 lo, hi;\nmov.b32 {lo, hi}, $2;\ncvt.rn.f16x2.e4m3x2 $0, lo;\ncvt.rn.f16x2.e4m3x2 $1, hi;\n}",
+             "=r,=r,r", loc, ip)
+    return tuple(Uint32(llvm.extractvalue(T.i32(), r, [i], loc=loc, ip=ip)) for i in range(2))
+
+
+@dsl_user_op
+def hmax2(a: Uint32, b: Uint32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(_asm(T.i32(), [Uint32(a), Uint32(b)], "max.f16x2 $0, $1, $2;", "=r,r,r", loc, ip))
+
+
+@dsl_user_op
+def f16x4_e4m3(a: Uint32, b: Uint32, f2: Uint32, *, loc=None, ip=None) -> Uint32:
+    """2 f16x2 times an f16x2 factor, rounded to 4 E4M3 (the second half of e4m3x4_mul)."""
+    return Uint32(_asm(T.i32(), [Uint32(a), Uint32(b), Uint32(f2)],
+                       "{\n.reg .b16 lo, hi;\n.reg .b32 x, y;\nmul.rn.f16x2 x, $1, $3;\nmul.rn.f16x2 y, $2, $3;\n"
+                       "cvt.rn.satfinite.e4m3x2.f16x2 lo, x;\ncvt.rn.satfinite.e4m3x2.f16x2 hi, y;\n"
+                       "mov.b32 $0, {lo, hi};\n}", "=r,r,r,r", loc, ip))
+
+
+@dsl_user_op
 def lds_v4(addr: Uint32, *, loc=None, ip=None):
     # side effects: keeps the load after the barrier wait that publishes the bytes
     r = llvm.inline_asm(llvm.StructType.get_literal([T.i32()] * 4), [Uint32(addr).ir_value(loc=loc, ip=ip)],
@@ -1882,7 +1905,7 @@ class DecodeV3(DecodeV2):
                 e = Uint32(mQe[b, h0 + hd % n]) * Uint32(0x01010101)
             sfb_pe_w[tidx] = e
         if tidx < n:
-            sG[tidx] = mQg[b, h0 + tidx]
+            sG[tidx] = mQg[b, h0 + tidx] * scale_log2
         cute.arch.fence_view_async_shared()
         cute.arch.sync_threads()
 
@@ -1915,7 +1938,7 @@ class DecodeV3(DecodeV2):
                             for G in cutlass.range_constexpr(2):
                                 rr, cw = 8 * dm + 2 * lw + G, 4 * blk + t4
                                 if cutlass.const_expr(self.n == 16):  # swizzled by the scale warps' word stores
-                                    cw = cw ^ (8 * (rr % 4))
+                                    cw = cw ^ (2 * (rr % 4))
                                 w = v_words_q(r[G], sSfT[rr, cw, dx])
                                 tmem_st16x128(tmem_v + Uint32(((32 * lw + 16 * G) << 16) + dm * 32 + blk * 4), w[0], w[1])
                     cute.arch.fence_view_async_tmem_store()
@@ -1938,7 +1961,9 @@ class DecodeV3(DecodeV2):
             # ---- scale layouts (two tokens per thread) once a tile has landed. Before writing those of tile j, tile
             # j - nd is released (the last reader of the derived buffers). That comes after QK(j - nd), so after the
             # softmax published P(j - nd - 2) and read k from the slot tile j reuses (8 slots).
-            tl = tidx - 448
+            # lane l of warp 14 + u takes tokens 32 (l / 8) + 16 u + 8 q + l % 8: the SFA words (4 per row of 32
+            # tokens) then go to 32 banks, not 8
+            tl = 32 * (lane // 8) + 16 * (warp - 14) + lane % 8
             s1, s2 = Uint32(0x5410), Uint32(0x6240)  # byte selectors of bytes4x4_t
             if (lane & 2) != 0:
                 s1 = Uint32(0x3276)
@@ -1953,7 +1978,7 @@ class DecodeV3(DecodeV2):
                     cute.arch.mbarrier_wait(stg.kvm.data_ptr() + nst + sp, ph)
                     cute.arch.mbarrier_wait(stg.kvc.data_ptr() + nst + sp, ph)
                 for q in cutlass.range_constexpr(2):
-                    tk = tl + 64 * q
+                    tk = tl + 8 * q
                     self.scale_layouts(sSfR, sfa_w, sSfT, sSfT8, sKf[j % 8, None], sx, j % nd, tk,
                                        t_beg + j * TILE + tk, t_end, s1, s2)
                 cute.arch.fence_view_async_shared()
@@ -2021,8 +2046,9 @@ class DecodeV3(DecodeV2):
             g_head = cute.make_rmem_tensor(frag, Float32)
             if cutlass.const_expr(not self.h32):  # with 32 heads they are read from shared memory each tile
                 cute.autovec_copy(v["tSsG"], g_head)
-            m_prev = cute.make_rmem_tensor(frag, Float32)
-            m_prev.fill(-Float32.inf)
+            # minus the head's running maximum, in log2 units (scores x g x scale_log2); 0 until the first tile sets it
+            mneg = cute.make_rmem_tensor(frag, Float32)
+            mneg.fill(0.0)
             l_acc = cute.make_rmem_tensor(frag, Float32)
             l_acc.fill(0.0)
             row = tScS[0][0]
@@ -2037,22 +2063,21 @@ class DecodeV3(DecodeV2):
                         sS[i] = sS[i] + sR[i]
                 cute.arch.fence_view_async_tmem_load()
                 hs.release()
-                for i in cutlass.range_constexpr(n):
+                for i in cutlass.range_constexpr(n):  # one FMA: the score in log2 units minus the running maximum
                     if cutlass.const_expr(self.h32):
-                        sS[i] = sS[i] * sG[tScS[i][1]]
+                        sS[i] = sS[i] * sG[tScS[i][1]] + mneg[i]
                     else:
-                        sS[i] = sS[i] * g_head[i]
+                        sS[i] = sS[i] * g_head[i] + mneg[i]
                 if t_beg + it * TILE + row >= t_end:
                     sS.fill(-Float32.inf)
                 # A head's maximum moves only when a score passes it by 2^5 (log2). Each thread tests its own scores
                 # and the barrier's OR tells the warpgroup; only then are the tile maxima exchanged.
                 m_thr = Float32.inf if "load" in self.stub else Float32(5.0)
-                lim = m_thr / scale_log2
                 grow = Int32(0)
                 if it == 0:
                     grow = Int32(1)
                 for i in cutlass.range_constexpr(n):
-                    if sS[i] > m_prev[i] + lim:
+                    if sS[i] > m_thr:
                         grow = Int32(1)
                 pf = cute.make_rmem_tensor(frag, Float32)
                 corr = cute.make_rmem_tensor(frag, Float32)
@@ -2070,18 +2095,19 @@ class DecodeV3(DecodeV2):
                         hd = tScS[i][1]
                         mt = cutlass.max(cutlass.max(sMx[it % 2, 0, hd], sMx[it % 2, 1, hd]),
                                          cutlass.max(sMx[it % 2, 2, hd], sMx[it % 2, 3, hd]))
-                        m_new = m_prev[i]
-                        if (mt - m_prev[i]) * scale_log2 > m_thr:
-                            m_new = mt
+                        d = Float32(0.0)  # how far the maximum moves
+                        if (mt > m_thr) | (it == 0):
+                            d = mt
                             if it > 0:
                                 need = Int32(1)
-                        pf[i] = cute.math.exp2((sS[i] - m_new) * scale_log2, fastmath=True)
-                        corr[i] = cute.math.exp2((m_prev[i] - m_new) * scale_log2, fastmath=True)
+                        pf[i] = cute.math.exp2(sS[i] - d, fastmath=True)
+                        # min: on the first tile l is 0 and d may be far below 0
+                        corr[i] = cute.math.exp2(cutlass.min(-d, Float32(0.0)), fastmath=True)
                         l_acc[i] = l_acc[i] * corr[i] + pf[i]
-                        m_prev[i] = m_new
+                        mneg[i] = mneg[i] - d
                 else:
                     for i in cutlass.range_constexpr(n):
-                        pf[i] = cute.math.exp2((sS[i] - m_prev[i]) * scale_log2, fastmath=True)
+                        pf[i] = cute.math.exp2(sS[i], fastmath=True)
                         l_acc[i] = l_acc[i] + pf[i]
                 hp = p_p.acquire_and_advance()
                 if need > 0:
@@ -2146,7 +2172,7 @@ class DecodeV3(DecodeV2):
                 l = sL[0, lane] + sL[1, lane] + sL[2, lane] + sL[3, lane]
                 lse = -Float32.inf
                 if l > 0.0:
-                    lse = m_prev[lane] * scale_log2 + cute.math.log2(l, fastmath=False)
+                    lse = cute.math.log2(l, fastmath=False) - mneg[lane]
                 mLse[z, b, h0 + lane] = lse
 
         cute.arch.sync_threads()
@@ -2157,7 +2183,8 @@ class DecodeV3(DecodeV2):
         """Scales of token tk of the tile in stage sx -> buffer dx: SFA words as stored (QK), block-major words x 2^-k
         (V) and k (P is scaled by 2^k; into kf). Rows past the end get scales 0, so V is exactly 0 there. The
         16 heads: the 4 lanes of a token group transpose their bytes and store words; the word of block b and tokens
-        4g .. 4g + 3 sits in column g ^ 8 (b % 4), so that the 4 lanes store into 4 different banks. 32 heads: bytes
+        4g .. 4g + 3 sits in column g ^ 2 (b % 4), so that with the scale warps' token order the 32 lanes store into
+        32 banks. 32 heads: bytes
         one by one, unswizzled; there the conversion's extra XOR per load and the shuffles measured slower."""
         msk = Uint32(~((t_end - 1 - tok) >> 31))
         base = Uint32(sSfR.iterator.toint()) + Uint32((sx * TILE + tk) * 32)
@@ -2165,22 +2192,36 @@ class DecodeV3(DecodeV2):
         if "load" in self.stub:
             w = (Uint32(0x38383838),) * 8
         w = [x & msk for x in w]
-        # k = how many of the bytes 0x6A, 0x72, 0x7A the largest scale reaches (6 x scale x 2^-k <= 432). Scales are
-        # positive (bytes < 0x80), so adding 0x80 - threshold to every byte never carries into the next one.
-        k = Uint32(0)
-        for c in (0x16161616, 0x0E0E0E0E, 0x06060606):
-            o = Uint32(0)
-            for x in w:
-                o = o | (x + Uint32(c))
-            o = o & Uint32(0x80808080)
-            k = k + ((o | (Uint32(0) - o)) >> 31)
+        # k = how many of 80, 160, 320 (E4M3 0x6A, 0x72, 0x7A) the largest scale reaches (6 x scale x 2^-k <= 432).
+        # 16 heads: from the f16 maximum of the scales, whose conversion the 2^-k multiply needs anyway; positive f16
+        # order as their bits (0x5500, 0x5900, 0x5D00), and bit 15 of bits + 0x8000 - threshold is the test. 32 heads
+        # (72 registers here: the 16 converted words would spill): per byte, adding 0x80 - threshold never carries
+        # into the next byte, as scales are positive.
+        if cutlass.const_expr(self.n == 16):
+            h = [e4m3x4_f16(x) for x in w]
+            hm = [y for p in h for y in p]
+            while len(hm) > 1:
+                hm = [hmax2(hm[i], hm[i + 1]) for i in range(0, len(hm), 2)]
+            m = hmax2(hm[0], hm[0] >> Uint32(16)) & Uint32(0xFFFF)
+            k = ((m + Uint32(0x2B00)) >> 15) + ((m + Uint32(0x2700)) >> 15) + ((m + Uint32(0x2300)) >> 15)
+        else:
+            k = Uint32(0)
+            for c in (0x16161616, 0x0E0E0E0E, 0x06060606):
+                o = Uint32(0)
+                for x in w:
+                    o = o | (x + Uint32(c))
+                o = o & Uint32(0x80808080)
+                k = k + ((o | (Uint32(0) - o)) >> 31)
         f2 = (Uint32(0x3C00) - (k << 10)) * Uint32(0x00010001)  # f16x2 2^-k
         for a in range(CKV // 64):
             sfa_w[tk % 32, tk // 32, a, dx] = w[a]
-            ws = e4m3x4_mul(w[a], f2)
+            if cutlass.const_expr(self.n == 16):
+                ws = f16x4_e4m3(h[a][0], h[a][1], f2)
+            else:
+                ws = e4m3x4_mul(w[a], f2)
             if cutlass.const_expr(self.n == 16):
                 col = bytes4x4_t(ws, s1, s2)  # block 4a + tk % 4 of the group's 4 tokens
-                sSfT[4 * a + tk % 4, (tk // 4) ^ (8 * (tk % 4)), dx] = col
+                sSfT[4 * a + tk % 4, (tk // 4) ^ (2 * (tk % 4)), dx] = col
             else:
                 for i in range(4):
                     sSfT8[4 * a + i, tk, dx] = ((ws >> (8 * i)) & Uint32(0xFF)).to(Uint8)
