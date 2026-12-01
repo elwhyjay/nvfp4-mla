@@ -103,6 +103,58 @@ def ldsm_t16(addr: Uint32, *, loc=None, ip=None):
     return tuple(Uint32(llvm.extractvalue(T.i32(), r, [i], loc=loc, ip=ip)) for i in range(2))
 
 
+def _f32s(r, k, loc, ip):
+    return tuple(Float32(llvm.extractvalue(T.f32(), r, [i], loc=loc, ip=ip)) for i in range(k))
+
+
+@dsl_user_op
+def bf16x2_f32(w: Uint32, *, loc=None, ip=None):
+    r = _asm(llvm.StructType.get_literal([T.f32()] * 2), [Uint32(w)],
+             "{\n.reg .b16 lo, hi;\nmov.b32 {lo, hi}, $2;\ncvt.f32.bf16 $0, lo;\ncvt.f32.bf16 $1, hi;\n}", "=f,=f,r",
+             loc, ip)
+    return _f32s(r, 2, loc, ip)
+
+
+@dsl_user_op
+def div_rn(a: Float32, b: Float32, *, loc=None, ip=None) -> Float32:
+    """IEEE division, as the CUDA query split computes it."""
+    return Float32(_asm(T.f32(), [Float32(a), Float32(b)], "div.rn.f32 $0, $1, $2;", "=f,f,f", loc, ip))
+
+
+@dsl_user_op
+def f32_bits(x: Float32, *, loc=None, ip=None) -> Uint32:
+    return Uint32(_asm(T.i32(), [Float32(x)], "mov.b32 $0, $1;", "=r,f", loc, ip))
+
+
+@dsl_user_op
+def bits_f32(x: Uint32, *, loc=None, ip=None) -> Float32:
+    return Float32(_asm(T.f32(), [Uint32(x)], "mov.b32 $0, $1;", "=f,r", loc, ip))
+
+
+@dsl_user_op
+def e4m3x2_round(a: Float32, b: Float32, *, loc=None, ip=None):
+    """a, b rounded to E4M3: (the 2 bytes, a in the low one; a and b as rounded)."""
+    r = _asm(llvm.StructType.get_literal([T.i32(), T.f32(), T.f32()]), [Float32(a), Float32(b)],
+             "{\n.reg .b16 h, lo, hi;\n.reg .b32 d;\ncvt.rn.satfinite.e4m3x2.f32 h, $4, $3;\ncvt.u32.u16 $0, h;\n"
+             "cvt.rn.f16x2.e4m3x2 d, h;\nmov.b32 {lo, hi}, d;\ncvt.f32.f16 $1, lo;\ncvt.f32.f16 $2, hi;\n}",
+             "=r,=f,=f,f,f", loc, ip)
+    return (Uint32(llvm.extractvalue(T.i32(), r, [0], loc=loc, ip=ip)),
+            Float32(llvm.extractvalue(T.f32(), r, [1], loc=loc, ip=ip)),
+            Float32(llvm.extractvalue(T.f32(), r, [2], loc=loc, ip=ip)))
+
+
+@dsl_user_op
+def e2m1x2_round(a: Float32, b: Float32, *, loc=None, ip=None):
+    """a, b rounded to E2M1: (the byte, a in the low nibble; a and b as rounded)."""
+    r = _asm(llvm.StructType.get_literal([T.i32(), T.f32(), T.f32()]), [Float32(a), Float32(b)],
+             "{\n.reg .b8 t;\n.reg .b16 lo, hi;\n.reg .b32 d;\ncvt.rn.satfinite.e2m1x2.f32 t, $4, $3;\n"
+             "cvt.u32.u8 $0, t;\ncvt.rn.f16x2.e2m1x2 d, t;\nmov.b32 {lo, hi}, d;\ncvt.f32.f16 $1, lo;\n"
+             "cvt.f32.f16 $2, hi;\n}", "=r,=f,=f,f,f", loc, ip)
+    return (Uint32(llvm.extractvalue(T.i32(), r, [0], loc=loc, ip=ip)),
+            Float32(llvm.extractvalue(T.f32(), r, [1], loc=loc, ip=ip)),
+            Float32(llvm.extractvalue(T.f32(), r, [2], loc=loc, ip=ip)))
+
+
 @dsl_user_op
 def v_words(w: Uint32, sf4: Uint32, *, loc=None, ip=None):
     """4 tokens x 1 byte (e2m1 channels 2c, 2c + 1) and the 4 tokens' block scales -> f16x2 words of token pairs:
@@ -263,6 +315,15 @@ def store8(dst: cute.Tensor, u0: Uint32, u1: Uint32, u2: Uint32, u3: Uint32):
     """Store 16 bytes held as 4 words to a shared-memory slice of 16 bytes (8 f16 or 32 e2m1)."""
     r = cute.make_rmem_tensor(cute.make_layout((1, 4)), Uint32)
     r[0], r[1], r[2], r[3] = u0, u1, u2, u3
+    cute.autovec_copy(cute.recast_tensor(r, dst.element_type), dst)
+
+
+@cute.jit
+def store2(dst: cute.Tensor, u: Uint32):
+    """Store the 2 low bytes of u to a shared-memory slice of 2 8-bit values (through dst's swizzle)."""
+    r = cute.make_rmem_tensor(cute.make_layout((1, 2), stride=(2, 1)), Uint8)
+    r[0, 0] = (u & Uint32(0xFF)).to(Uint8)
+    r[0, 1] = ((u >> Uint32(8)) & Uint32(0xFF)).to(Uint8)
     cute.autovec_copy(cute.recast_tensor(r, dst.element_type), dst)
 
 
@@ -1138,6 +1199,7 @@ class DecodeV2:
             v_bar: cute.struct.MemRange[cutlass.Int64, 2 * nv]
             p_bar: cute.struct.MemRange[cutlass.Int64, 2 * npb]
             o_bar: cute.struct.MemRange[cutlass.Int64, 1]  # one arrival per finished PV (lazy)
+            d_bar: cute.struct.MemRange[cutlass.Int64, 1]  # the last PV has finished
             tma_bar: cute.struct.MemRange[cutlass.Int64, nst]  # tma: the raw bytes of a stage have landed
             tmem_buf: Int32
 
@@ -1168,7 +1230,7 @@ class DecodeV2:
                                  cute.make_layout((32, 4, CKV // 64, nd), stride=(4, 1, 128, 1024)))
         sfb_w = cute.make_tensor(cute.recast_ptr(sSFB.iterator, dtype=Uint32),
                                  cute.make_layout((32, 4, CKV // 64, self.nsfb), stride=(4, 1, 128, 1024)))
-        o_bar, tma_bar = stg.o_bar.data_ptr(), stg.tma_bar.data_ptr()
+        o_bar, d_bar, tma_bar = stg.o_bar.data_ptr(), stg.d_bar.data_ptr(), stg.tma_bar.data_ptr()
 
         thr128 = lambda: pipeline.CooperativeGroup(pipeline.Agent.Thread, 128)
         thr = lambda k: pipeline.CooperativeGroup(pipeline.Agent.Thread, k)
@@ -1193,6 +1255,7 @@ class DecodeV2:
         softmax_bar = pipeline.NamedBarrier(barrier_id=2, num_threads=128)
         if tidx == 0:
             cute.arch.mbarrier_init(o_bar, 1)
+            cute.arch.mbarrier_init(d_bar, 1)
             if cutlass.const_expr(self.tma):
                 for s in cutlass.range_constexpr(nst):
                     cute.arch.mbarrier_init(tma_bar + s, 1)
@@ -1422,6 +1485,8 @@ class DecodeV2:
                     if cutlass.const_expr(self.lazy):
                         with cute.arch.elect_one():
                             tcgen05.commit(o_bar)
+                            if it == n_tiles:
+                                tcgen05.commit(d_bar)
 
         if role == 2:
             cute.arch.setmaxregister_increase(self.regs[2])
@@ -1552,8 +1617,8 @@ class DecodeV2:
 
             # ---- epilogue: wait for the last PV, then O^T / l
             if cutlass.const_expr(self.lazy):
-                if n_tiles > 0:
-                    cute.arch.mbarrier_wait(o_bar, (n_tiles - 1) % 2)
+                if n_tiles > 0:  # not o_bar: its parity passes while PV(n - 2) still runs
+                    cute.arch.mbarrier_wait(d_bar, 0)
             else:
                 hp = p_p.acquire_and_advance()
             l_lane = Float32(0.0)
@@ -1668,6 +1733,9 @@ class DecodeV3(DecodeV2):
     v3.2: 32 heads per CTA (n = 32) when the head count allows, so the cache is read and converted once per 32 heads.
 
     v3.6: the 3 RoPE query terms stacked along N (one MMA of N = 3n per K-step), term t into score term t's columns.
+
+    v3.9: the query split (NVFP4 and RoPE terms, as the CUDA query_terms and rope_terms) in the prologue, from the
+    BF16 query.
     """
 
     def __init__(self, n: int, page_size: int, terms: int, stub: str = ""):
@@ -1685,10 +1753,10 @@ class DecodeV3(DecodeV2):
                 self.nd = 3
 
     @cute.jit
-    def __call__(self, q4: cute.Tensor, qsf: cute.Tensor, qg: cute.Tensor, qpe8: cute.Tensor, qpe_e: cute.Tensor,
-                 ckv: cute.Tensor, sf: cute.Tensor, kpe: cute.Tensor, page_table: cute.Tensor, kv_lens: cute.Tensor,
-                 out: cute.Tensor, o_part: cute.Tensor, lse_part: cute.Tensor, chunk: Int32, splits: Int32,
-                 scale_log2: Float32, out_scale: Float32, stream):
+    def __call__(self, q_nope: cute.Tensor, q_pe: cute.Tensor, ckv: cute.Tensor, sf: cute.Tensor, kpe: cute.Tensor,
+                 page_table: cute.Tensor, kv_lens: cute.Tensor, out: cute.Tensor, o_part: cute.Tensor,
+                 lse_part: cute.Tensor, chunk: Int32, splits: Int32, scale_log2: Float32, kpe_ratio: Float32,
+                 out_scale: Float32, stream):
         n, st = self.n, self.stages
         nq = self.terms * n
         mma_qk = cute.make_tiled_mma(tcgen05.MmaMXF4NVF4Op(Float8E4M3FN, (TILE, nq, 64), tcgen05.CtaGroup.ONE,
@@ -1713,7 +1781,7 @@ class DecodeV3(DecodeV2):
         # the RoPE scale factors as one 128-channel chunk (4 per row; K-steps 0, 1 used): a 64-channel tiler does not
         # divide the scale-factor atom
         tiler_pe = (TILE, 3 * n, 4 * 32)
-        self.kernel(q4, qsf, qg, qpe8, qpe_e, page_table, kv_lens, out, o_part, lse_part, chunk, scale_log2, out_scale,
+        self.kernel(q_nope, q_pe, page_table, kv_lens, out, o_part, lse_part, chunk, scale_log2, kpe_ratio, out_scale,
                     tma_k, mTK, tma_sf, mTSf, tma_pe, mTPe, mma_qk, mma_pe, mma_vp, mma_sn,
                     cute.tile_to_shape(atom4, (TILE, CKV, st), order=(0, 1, 2)),
                     cute.tile_to_shape(atom4, (nq, CKV), order=(0, 1)),
@@ -1725,7 +1793,7 @@ class DecodeV3(DecodeV2):
                     bsl.make_smem_layout_sfb(mma_qk, (TILE, nq, CKV), SF_VEC, 1),
                     bsl.make_smem_layout_sfa(mma_pe, tiler_pe, 32, 1),
                     bsl.make_smem_layout_sfb(mma_pe, tiler_pe, 32, 1)).launch(
-            grid=[qg.shape[1] // n, qg.shape[0], splits], block=[512, 1, 1], min_blocks_per_mp=1, stream=stream)
+            grid=[q_nope.shape[1] // n, q_nope.shape[0], splits], block=[512, 1, 1], min_blocks_per_mp=1, stream=stream)
 
     def views(self, mma_qk, mma_pe, mma_vp, mma_sn, lsfa, lsfb, lsfa_pe, lsfb_pe, lp1, tmem_ptr, sK4, sQ4, sKpe, sQpe,
               sP, sSFA, sSFB, sSFApe, sSFBpe, sG, wt):
@@ -1795,9 +1863,9 @@ class DecodeV3(DecodeV2):
         return locals()
 
     @cute.kernel
-    def kernel(self, mQ4: cute.Tensor, mQsf: cute.Tensor, mQg: cute.Tensor, mQp8: cute.Tensor, mQe: cute.Tensor,
-               mPt: cute.Tensor, mLens: cute.Tensor, mOut: cute.Tensor, mOpart: cute.Tensor, mLse: cute.Tensor,
-               chunk: Int32, scale_log2: Float32, out_scale: Float32, tma_k, mTK, tma_sf, mTSf, tma_pe, mTPe,
+    def kernel(self, mQn: cute.Tensor, mQp: cute.Tensor, mPt: cute.Tensor, mLens: cute.Tensor, mOut: cute.Tensor,
+               mOpart: cute.Tensor, mLse: cute.Tensor, chunk: Int32, scale_log2: Float32, kpe_ratio: Float32,
+               out_scale: Float32, tma_k, mTK, tma_sf, mTSf, tma_pe, mTPe,
                mma_qk: cute.TiledMma, mma_pe: cute.TiledMma, mma_vp: cute.TiledMma, mma_sn: cute.TiledMma,
                lk4: cute.ComposedLayout, lq4: cute.ComposedLayout, lkpe: cute.ComposedLayout,
                lqpe: cute.ComposedLayout, lp: cute.ComposedLayout, lp1: cute.ComposedLayout, lsfa: cute.Layout,
@@ -1820,6 +1888,7 @@ class DecodeV3(DecodeV2):
             v_bar: cute.struct.MemRange[cutlass.Int64, 2 * nv]
             p_bar: cute.struct.MemRange[cutlass.Int64, 2 * npb]
             o_bar: cute.struct.MemRange[cutlass.Int64, 1]
+            d_bar: cute.struct.MemRange[cutlass.Int64, 1]
             tma_bar: cute.struct.MemRange[cutlass.Int64, nst]
             tmem_buf: Int32
 
@@ -1846,13 +1915,15 @@ class DecodeV3(DecodeV2):
                                  cute.make_layout((32, 4, CKV // 64, nd), stride=(4, 1, 128, 1024)))
         sfb_w = cute.make_tensor(cute.recast_ptr(sSFB.iterator, dtype=Uint32),
                                  cute.make_layout((32, 4, CKV // 64), stride=(4, 1, 128)))
-        o_bar, tma_bar = stg.o_bar.data_ptr(), stg.tma_bar.data_ptr()
+        o_bar, d_bar, tma_bar = stg.o_bar.data_ptr(), stg.d_bar.data_ptr(), stg.tma_bar.data_ptr()
 
         thr = lambda k: pipeline.CooperativeGroup(pipeline.Agent.Thread, k)
         one = pipeline.CooperativeGroup(pipeline.Agent.Thread)
         kvm = pipeline.PipelineAsyncUmma.create(num_stages=nst, producer_group=thr(64), consumer_group=one,
                                                 barrier_storage=stg.kvm.data_ptr(), defer_sync=True)
-        kvc = pipeline.PipelineAsync.create(num_stages=nst, producer_group=thr(64), consumer_group=thr(256),
+        # the softmax also releases the stage: it reads the tile's k, and its parity wait on the full barrier needs the
+        # barrier not to move a phase further first
+        kvc = pipeline.PipelineAsync.create(num_stages=nst, producer_group=thr(64), consumer_group=thr(384),
                                             barrier_storage=stg.kvc.data_ptr(), defer_sync=True)
         _, kvm_c = kvm.make_participants()
         _, kvc_c = kvc.make_participants()
@@ -1868,6 +1939,7 @@ class DecodeV3(DecodeV2):
         softmax_bar = pipeline.NamedBarrier(barrier_id=2, num_threads=128)
         if tidx == 0:
             cute.arch.mbarrier_init(o_bar, 1)
+            cute.arch.mbarrier_init(d_bar, 1)
             for s in cutlass.range_constexpr(nst):
                 cute.arch.mbarrier_init(tma_bar + s, 1)
         cute.arch.mbarrier_init_fence()
@@ -1877,35 +1949,80 @@ class DecodeV3(DecodeV2):
         tmem.wait_for_alloc()
         tmem_ptr = tmem.retrieve_ptr(Float32)
 
-        # ---- prologue (all 512 threads): query terms and scales, RoPE as 3 E4M3 terms
+        # ---- prologue (all 512 threads): zero the query's scale factors, then warp w splits query rows w, w + 16
+        # RoPE scale factors, one 512-byte chunk each: word i holds the 4 of row (i / 4) + 32 (i % 4). The cache's are 1
+        # (UE8M0 0x7F), the query's 2^e of its head (below).
+        sfa_pe_w = cute.make_tensor(cute.recast_ptr(sSFApe.iterator, dtype=Uint32), cute.make_layout(128))
+        sfb_pe_w = cute.make_tensor(cute.recast_ptr(sSFBpe.iterator, dtype=Uint32), cute.make_layout(128))
         for i in cutlass.range(tidx, 1024, 512):
             sfb_w[i % 32, (i // 32) % 4, i // 128] = Uint32(0)
-        cute.arch.sync_threads()
-        for i in cutlass.range(tidx, n * terms * (CKV // 32), 512):
-            r, t, c = i // (terms * (CKV // 32)), (i // (CKV // 32)) % terms, i % (CKV // 32)
-            w = ld_v4(addr_of(mQ4) + ((Int64(b * mQ4.shape[1] + h0 + r) * terms + t) * (CKV // 2) + 16 * c))
-            store8(cute.local_tile(sQ4, (1, 32), (t * n + r, c)), w[0], w[1], w[2], w[3])
-        for i in cutlass.range(tidx, n * terms * (CKV // 64), 512):
-            r, t, a = i // (terms * (CKV // 64)), (i // (CKV // 64)) % terms, i % (CKV // 64)
-            w = ld_u32(addr_of(mQsf) + ((Int64(b * mQsf.shape[1] + h0 + r) * terms + t) * (CKV // 16) + 4 * a))
-            sfb_w[(t * n + r) % 32, (t * n + r) // 32, a] = w
-        for i in cutlass.range(tidx, n * 3 * (KPE // 16), 512):
-            r, t, c = i // (3 * (KPE // 16)), (i // (KPE // 16)) % 3, i % (KPE // 16)
-            w = ld_v4(addr_of(mQp8) + ((Int64(b * mQp8.shape[1] + h0 + r) * 3 + t) * KPE + 16 * c))
-            store8(cute.local_tile(sQpe, (1, 16), (t * n + r, c)), w[0], w[1], w[2], w[3])
-        # RoPE scale factors, one 512-byte chunk each: word i holds the 4 of row (i / 4) + 32 (i % 4). The cache's are 1
-        # (UE8M0 0x7F), the query's 2^e of its head.
         if tidx < 128:
-            hd = tidx // 4 + 32 * (tidx % 4)
-            sfa_pe_w = cute.make_tensor(cute.recast_ptr(sSFApe.iterator, dtype=Uint32), cute.make_layout(128))
-            sfb_pe_w = cute.make_tensor(cute.recast_ptr(sSFBpe.iterator, dtype=Uint32), cute.make_layout(128))
             sfa_pe_w[tidx] = Uint32(0x7F7F7F7F)
-            e = Uint32(0)
-            if hd < 3 * n:
-                e = Uint32(mQe[b, h0 + hd % n]) * Uint32(0x01010101)
-            sfb_pe_w[tidx] = e
-        if tidx < n:
-            sG[tidx] = mQg[b, h0 + tidx] * scale_log2
+            sfb_pe_w[tidx] = Uint32(0)
+        cute.arch.sync_threads()
+        sfb8 = cute.make_tensor(cute.recast_ptr(sSFB.iterator, dtype=Uint8), cute.make_layout(4096))
+        for rh in cutlass.range_constexpr(n // 16):
+            qr = warp + 16 * rh
+            qrow = Int64(b * mQn.shape[1] + h0 + qr)
+            # NVFP4 terms with one scale g = amax / (6 x 448) per row; lane j has channels 16 j .. 16 j + 15
+            qsrc = addr_of(mQn) + (qrow * CKV + 16 * lane) * 2
+            qv = []
+            for qx in ld_v4(qsrc) + ld_v4(qsrc + 16):
+                qv += list(bf16x2_f32(qx))
+            qamax = Float32(0.0)
+            for qx in qv:
+                qamax = cutlass.max(qamax, cute.math.absf(qx))
+            qamax = cute.arch.warp_redux_sync(qamax, kind="fmax")
+            qg = Float32(1.0)
+            if qamax > 0.0:
+                qg = div_rn(qamax, Float32(6.0 * 448.0))
+            for t in cutlass.range_constexpr(terms):
+                qbm = Float32(0.0)
+                for qx in qv:
+                    qbm = cutlass.max(qbm, cute.math.absf(qx))
+                qs8, qsd, _ = e4m3x2_round(div_rn(qbm, Float32(6.0) * qg), Float32(0.0))
+                qinv = Float32(0.0)  # 0 when the block's scale rounds to 0: codes and remainder stay 0
+                if qsd > 0.0:
+                    qinv = div_rn(Float32(1.0), qsd * qg)
+                qback = qsd * qg
+                qw = [Uint32(0), Uint32(0)]
+                for i in cutlass.range_constexpr(8):  # what this term holds is subtracted (decoded exactly)
+                    qc2, qfa, qfb = e2m1x2_round(qv[2 * i] * qinv, qv[2 * i + 1] * qinv)
+                    qw[i // 4] = qw[i // 4] | (qc2 << Uint32(8 * (i % 4)))
+                    qv[2 * i] = qv[2 * i] - qfa * qback
+                    qv[2 * i + 1] = qv[2 * i + 1] - qfb * qback
+                qw2 = cute.arch.shuffle_sync_down(qw[0], 1)
+                qw3 = cute.arch.shuffle_sync_down(qw[1], 1)
+                if lane % 2 == 0:
+                    store8(cute.local_tile(sQ4, (1, 32), (t * n + qr, lane // 2)), qw[0], qw[1], qw2, qw3)
+                qrq = t * n + qr
+                sfb8[4 * (4 * (qrq % 32) + qrq // 32 + 128 * (lane // 4)) + lane % 4] = (qs8 & Uint32(0xFF)).to(Uint8)
+            if lane == 0:
+                sG[qr] = qg * scale_log2
+            # 3 E4M3 RoPE terms in units of u = g / ratio times 2^e, the smallest that fits (e as the MMA's UE8M0
+            # scale factor); lane j has channels 2 j, 2 j + 1
+            qx0, qx1 = bf16x2_f32(ld_u32(addr_of(mQp) + (qrow * KPE + 2 * lane) * 2))
+            qpmax = cute.arch.warp_redux_sync(cutlass.max(cute.math.absf(qx0), cute.math.absf(qx1)), kind="fmax")
+            qu = div_rn(qg, kpe_ratio)
+            qe = Int32(0)
+            if qpmax > 0.0:  # ceil(log2(amax / (448 u))) from the bits, then one step up if the rounding fell short
+                qbits = f32_bits(div_rn(qpmax, Float32(448.0) * qu))
+                qe = Int32((qbits >> Uint32(23)) & Uint32(0xFF)) - 127
+                if (qbits & Uint32(0x7FFFFF)) != Uint32(0):
+                    qe = qe + 1
+                qe = cutlass.max(cutlass.min(qe, Int32(127)), Int32(-126))
+                if qpmax > Float32(448.0) * (qu * bits_f32(Uint32(qe + 127) << Uint32(23))):
+                    qe = cutlass.min(qe + 1, Int32(127))
+            qsc = qu * bits_f32(Uint32(qe + 127) << Uint32(23))
+            qpinv = div_rn(Float32(1.0), qsc)
+            for t in cutlass.range_constexpr(3):
+                qb2, qd0, qd1 = e4m3x2_round(qx0 * qpinv, qx1 * qpinv)
+                qx0 = qx0 - qd0 * qsc
+                qx1 = qx1 - qd1 * qsc
+                store2(cute.local_tile(sQpe, (1, 2), (t * n + qr, lane)), qb2)
+                if lane == 0:
+                    qrq = t * n + qr
+                    sfb_pe_w[4 * (qrq % 32) + qrq // 32] = Uint32(qe + 127) * Uint32(0x01010101)
         cute.arch.fence_view_async_shared()
         cute.arch.sync_threads()
 
@@ -2036,6 +2153,8 @@ class DecodeV3(DecodeV2):
                     hp.release()
                     with cute.arch.elect_one():
                         tcgen05.commit(o_bar)
+                        if it == n_tiles:
+                            tcgen05.commit(d_bar)
 
         if role == 2:
             cute.arch.setmaxregister_increase(self.regs[2])
@@ -2116,6 +2235,7 @@ class DecodeV3(DecodeV2):
                 # the scale warps' arrival on the stage's full barrier orders their 2^k store before this load
                 cute.arch.mbarrier_wait(stg.kvc.data_ptr() + it % nst, (it // nst) % 2)
                 kf = Float32(Uint32(1) << Uint32(sKf[it % 8, row]))
+                cute.arch.mbarrier_arrive(stg.kvc.data_ptr() + nst + it % nst)
                 for i in cutlass.range_constexpr(n):
                     pf[i] = pf[i] * kf
                 p8 = cute.make_rmem_tensor(frag, Float8E4M3FN)
@@ -2128,8 +2248,8 @@ class DecodeV3(DecodeV2):
                 hp.commit()
 
             # ---- epilogue: wait for the last PV, then O^T / l
-            if n_tiles > 0:
-                cute.arch.mbarrier_wait(o_bar, (n_tiles - 1) % 2)
+            if n_tiles > 0:  # not o_bar: its parity passes while PV(n - 2) still runs
+                cute.arch.mbarrier_wait(d_bar, 0)
             l_lane = Float32(0.0)
             for i in cutlass.range_constexpr(n):
                 li = cute.arch.warp_reduction_sum(l_acc[i])
@@ -2292,11 +2412,11 @@ def _compiled3(n: int, page_size: int, terms: int, stub: str = ""):
                                                      assumed_align=align)
 
     return cute.compile(
-        DecodeV3(n, page_size, terms, stub), t(Uint8, (b, h, terms, CKV // 2)), t(Uint8, (b, h, terms, CKV // 16), 4),
-        t(Float32, (b, h), 4), t(Uint8, (b, h, 3, KPE)), t(Uint8, (b, h), 4), t(Uint8, (p, page_size, CKV // 2)),
-        t(Uint8, (p, page_size, CKV // 16)), t(Uint8, (p, page_size, KPE)), t(Int32, (b, mp), 4), t(Int32, (b,), 4),
-        t(BFloat16, (b, h, CKV)), t(Float32, (s, b, h, CKV)), t(Float32, (s, b, h), 4), Int32(TILE), Int32(1),
-        Float32(1.0), Float32(1.0), cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+        DecodeV3(n, page_size, terms, stub), t(BFloat16, (b, h, CKV)), t(BFloat16, (b, h, KPE)),
+        t(Uint8, (p, page_size, CKV // 2)), t(Uint8, (p, page_size, CKV // 16)), t(Uint8, (p, page_size, KPE)),
+        t(Int32, (b, mp), 4), t(Int32, (b,), 4), t(BFloat16, (b, h, CKV)), t(Float32, (s, b, h, CKV)),
+        t(Float32, (s, b, h), 4), Int32(TILE), Int32(1), Float32(1.0), Float32(1.0), Float32(1.0),
+        cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
         options="--enable-tvm-ffi")
 
 
@@ -2348,6 +2468,8 @@ def decode(q_nope, q_pe, ckv_cache, ckv_sf_cache, kpe_cache, page_table, kv_lens
             lse_part, chunk, splits, sm_scale * ckv_scale * LOG2E, kpe_scale / ckv_scale, ckv_scale)
     if version == 0:
         _compiled(n, ckv_cache.shape[1])(q_nope, q_pe, *args)
+    elif version == 4:  # the query split runs in the kernel's prologue
+        _compiled3(n, ckv_cache.shape[1], terms)(q_nope.contiguous(), q_pe.contiguous(), *args)
     else:
         q4, qsf, g = _load().query_terms(q_nope, terms)
         if version == 3:
@@ -2356,9 +2478,6 @@ def decode(q_nope, q_pe, ckv_cache, ckv_sf_cache, kpe_cache, page_table, kv_lens
             else:  # unused by the kernel
                 qp8, qps = q_pe.new_empty(B, H, 3, KPE, dtype=torch.uint8), g
             _compiled2(n, ckv_cache.shape[1], terms, feat)(q4, qsf, g, q_pe, qp8, qps, *args)
-        elif version == 4:
-            qp8, qe = _load().rope_terms(q_pe, 3, g, kpe_scale / ckv_scale)
-            _compiled3(n, ckv_cache.shape[1], terms)(q4, qsf, g, qp8, qe, *args[:-2], args[-1])
         else:
             _compiled1(n, ckv_cache.shape[1], terms, False, version == 2)(q4, qsf, g, q_pe, *args)
     if splits > 1:

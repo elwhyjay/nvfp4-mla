@@ -2685,3 +2685,191 @@ arithmetic is not most of its time (it also waits for S, loads S from tensor mem
 
 In the B200 sweep for the README: H=16 B64 64K 0.298 ms against Cake's 0.319 (68% of the achievable DRAM bandwidth,
 Cake 63%); H=128 B64 64K 1.289 against 0.541 (2.4x; 27% of the 3-term floor against Cake's 37% of its own).
+
+### V3.8 hypothesis: the conversion in fewer, wider instructions
+
+Per warp and tile the convert warps issue 16 `ldmatrix.m16n16.x1.trans.b8` (one 16-token block of 32 channels each),
+32 QMUL4 pairs with their scale loads, and 32 `tcgen05.st.16x128b.x1` (4 columns each). The 4 blocks of a half tile
+land in 16 consecutive TMEM columns, so one `.x4` store per half, channel chunk and lane half replaces 4; two
+neighbouring blocks come from one `ldmatrix.m16n16.x2` (lanes 16-31 address the second). 16 + 32 instructions become
+8 + 8 per warp and tile, about 10% of the convert warps' instructions, which run in all four sub-partitions.
+
+Prediction (one process against V3.7): the error unchanged; H=16 B64 64K and H=128 B16 64K 0-2% faster (the last
+two changes gained less than their share of instructions).
+
+### V3.8 result: neutral, not kept
+
+Tests pass, the error is unchanged. One process, ms:
+
+| shape | V3.7 | V3.8 |
+|---|---|---|
+| H=16 B64 64K | 0.2969 | 0.2990 |
+| H=16 B16 64K | 0.0939 | 0.0941 |
+| H=16 B64 16K | 0.1016 | 0.1020 |
+| H=128 B16 64K | 0.3596 | 0.3571 |
+| H=128 B64 64K | 1.3069 | 1.2946 |
+| H=128 B64 8K | 0.2015 | 0.2007 |
+
++0.2-0.7% at 16 heads, -0.4-0.9% at 128: within 1% both ways, under the 3% the log keeps changes for. The code
+stays at V3.7.
+
+### Where a call's fixed cost goes
+
+Per-kernel GPU time of one call (L2 flushed), one wave (128 CTAs), no KV split, against the tiles per CTA, us:
+
+| tiles per CTA | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| decode, 16 heads (H=16 B128) | 11.7 | 13.7 | 17.0 | 22.6 | 33.4 | 52.9 | 87.3 |
+| decode, 32 heads (H=128 B32) | 13.4 | 15.2 | 18.2 | 24.7 | 35.6 | 56.8 | 97.9 |
+
+Besides the decode, each call runs `query_terms_kernel` (3.7-4.8 us) and `rope_terms_kernel` (2.9-3.3 us), and the
+combine when the KV is split. In the steady state a tile takes 1.08 us at 16 heads and 1.28 at 32; the line through
+32 and 64 tiles meets 0 tiles at 18.5 and 15.7 us. One tile alone takes 11.7 us: the prologue, the first tile's way
+through all roles and the epilogue.
+
+The two query kernels are 6.8 us per call, about Cake's lead at H=16 B1 64K (0.028 against 0.021 ms) and most of it
+at 1 x 4K (0.020 against 0.012). They split 16-32 rows of 576 values per CTA, which the CTA's 16 warps can do in
+the prologue while the TMEM allocation and the first TMA run; each split CTA then repeats that work, which is small.
+
+### V3.9 hypothesis: the query split in the prologue
+
+The decode takes q_nope and q_pe in BF16. In the prologue warp w splits row w (and w + 16 with 32 heads) as the CUDA
+kernels do, with the same conversions (`cvt.rn.satfinite.e4m3x2.f32`, `.e2m1x2.f32`, and back): the 3 latent NVFP4
+terms with g = amax / (6 x 448), and the 3 RoPE E4M3 terms with the UE8M0 2^e for the unit g / ratio. The terms go
+straight into sQ4, the SFB scale words, sQpe, sG and the RoPE scale factors.
+
+Prediction: the error unchanged to 4 digits; per call 5-6 us less (the two kernels' 6.8 minus 1-2 us more
+prologue): H=16 B1 64K and B1 4K 15-25% faster, H=16 B64 64K about 2%.
+
+### V3.9 result: about 4 us per call, the output bit for bit the same
+
+The first build stored the RoPE bytes through a byte view of sQpe (`recast_tensor`), which drops the tile's 64-byte
+swizzle: only rows 0, 1, 8 and 9 of every 16 (those the swizzle leaves in place) were right. Through the swizzled
+tile, as the latent terms are stored, the output equals V3.7's exactly (relative L2 difference 0) for 2, 3 and 4
+terms, 16 and 32 heads per CTA, both scale settings; tests pass. One process, ms:
+
+| shape | V3.7 | V3.9 | Cake |
+|---|---|---|---|
+| H=16 B1 4K | 0.0203 | **0.0160** (-21%) | 0.0119 |
+| H=16 B1 64K | 0.0287 | **0.0252** (-12%) | 0.0206 |
+| H=16 B4 64K | 0.0429 | 0.0385 (-10%) | 0.0335 |
+| H=16 B16 64K | 0.0950 | 0.0910 (-4%) | 0.0876 |
+| H=16 B64 64K | 0.3002 | 0.2974 (-1%) | 0.3197 |
+| H=128 B1 64K | 0.0443 | 0.0426 (-4%) | 0.0337 |
+| H=128 B4 16K | 0.0477 | 0.0461 (-3%) | 0.0453 |
+| H=128 B16 / B64 64K | 0.3627 / 1.3144 | 0.3597 / 1.3084 | 0.3064 / 0.5489 |
+
+3.5-4.4 us less per call at 16 heads, against the predicted 5-6: the prologue takes about 2.8 us of the kernels'
+6.8 (the split is a chain of dependent conversions per term, and the first TMA waits for it). The small shapes gain
+12-21%, within or near the prediction (15-25%); batch 64 gains 1% (predicted about 2%).
+
+### V3.9b: tile 0's TMA before the query split
+
+The first tile's copy waited for the prologue. Stage 0 starts empty, so the TMA warp can issue tile 0 before it
+splits its query row (n_tiles is computed before the prologue; the TMA loop skips tile 0). Output again the same bit
+for bit; tests pass. One process, ms:
+
+| shape | V3.7 | V3.9 | V3.9b | Cake |
+|---|---|---|---|---|
+| H=16 B1 4K | 0.0199 | 0.0163 | **0.0146** | 0.0127 |
+| H=16 B1 64K | 0.0282 | 0.0240 | **0.0224** | 0.0210 |
+| H=16 B4 64K | 0.0420 | 0.0380 | 0.0358 | 0.0338 |
+| H=16 B16 64K | 0.0946 | 0.0908 | 0.0890 | 0.0867 |
+| H=16 B64 64K | 0.2980 | 0.2961 | 0.2935 | 0.3189 |
+| H=128 B1 64K | 0.0443 | 0.0425 | 0.0403 | 0.0337 |
+| H=128 B4 16K | 0.0479 | 0.0461 | **0.0440** | 0.0441 |
+| H=128 B16 / B64 64K | 0.3598 / 1.3095 | 0.3572 / 1.3042 | 0.3572 / 1.3062 | 0.3042 / 0.5424 |
+
+1.6-2.2 us more per call. Against V3.7 the small shapes are 15-27% faster at 16 heads and 8-9% at 128; Cake's lead at
+16 heads is now 2-15% at batch 1-16 (it was 4-60%), and at H=128 B4 16K the two are equal.
+
+### Before 20 warps: the bound of halving the scale warps' work
+
+A 20-warp CTA at 16 heads would put the scale layouts on 4 warps, one per sub-partition, so sub-partitions 2 and 3
+would carry half of that work. Its cost is large: 640 threads start with 96 registers, and 480 per thread over the
+5 warpgroups do not fit the softmax's 152, two warpgroups of scale warps at about 104 (at 72 the f16 path for k
+spills, V3.7) and the convert warps. The bound first: a stub whose scale warps lay out only one of their two tokens
+per tile (wrong output; the pipeline signals unchanged). Moving half the work to sub-partitions 0 and 1 cannot gain
+more than removing it. Rule: under 3% at H=16 B64 64K, no 20-warp kernel.
+
+The stub hung: two calls ran, then a later one never finished (Modal's 1-hour limit, then again under a 20-minute
+`timeout`). Its skipped tokens keep the scale layouts that earlier CTAs left in shared memory; no wait in the code
+depends on them, and the cause was not found. The bound is taken the other way instead: a stub whose scale warps lay
+out both tokens twice (the same values stored again after a shared-memory fence, so the output is right). Contention
+for issue slots grows faster than the load, so removing half the work gains less than adding the same amount costs.
+Rule unchanged: under 3% at H=16 B64 64K for the doubled work, no 20-warp kernel.
+
+Doubling it, the output the same bit for bit, ms: H=16 B64 64K 0.2939 -> 0.3913 (+33%), B16 64K 0.0894 -> 0.1028
+(+15%), B64 16K 0.0967 -> 0.1166 (+21%), H=128 B16 64K 0.3572 -> 0.4427 (+24%). Too loose to be a bound: twice the
+work makes the scale warps themselves the period (about 2 x 0.67 of it), so it does not separate their own time from
+the issue slots they take from the others.
+
+### Why the half stub hung: the softmax waits on a barrier it does not release
+
+Before it reads a tile's k (the power of two per token), the softmax waits with a parity wait on the stage's `kvc`
+full barrier, which the scale warps arrive on. Only the convert warps release that stage. Once they have converted
+V(it) (which needs only PV(it - 1), so P(it - 1)), the stage can be refilled with tile it + nst and laid out by the
+scale warps before the softmax of tile it gets to its wait. The barrier is then two phases further, the parity is the
+one it waits for again, and the softmax waits for a phase that needs its own P: a deadlock. At full work the scale
+warps take about two thirds of a period and never get that far ahead; with half the work they do. The committed
+kernel has the same race, only further from happening.
+
+Fix: the softmax's 128 threads arrive on the stage's empty barrier right after they read k (the consumer count 256
+-> 384). The stage then cannot be refilled before the softmax has read its k, and the full barrier cannot move past
+the phase it waits for. Prediction: the output the same bit for bit; time within 1% (the release of a stage moves at
+most to the softmax's read, with 4 stages ahead at 16 heads and 3 at 32); the half stub runs.
+
+### Result: the fix alone runs, the half stub still hangs
+
+With the fix, the output is the same bit for bit (2-4 terms, 16 and 32 heads) and the time the same (H=16 B1 4K
+0.0144 / 0.0144, B1 64K 0.0222 / 0.0221, B4 64K 0.0360 / 0.0357 ms); 1000 calls in a row at H=16 B16 64K run. The half
+stub still hangs, between its 120th and 150th call. The full README sweep of V3.9b also hung once (at H=16 B4 64K in
+the version table, after `bench.py` had run all 32 shapes), so the committed kernel can hang at full work too.
+
+The second race is in the epilogue. It waits on `o_bar` (one phase per finished PV) for the parity of PV(n - 1). On
+the last tile the softmax knows only that PV(n - 3) has finished (QK(n - 1) was issued after it). If V(n - 2) is still
+being converted when the softmax gets to the epilogue, the barrier stands at PV(n - 2)'s phase, whose parity is the
+other one, and the wait passes at once: O is read before the last two PVs, and after the final `sync_threads` the
+tensor memory is freed while they run. The faster the softmax is against the conversion, the likelier; the half stub
+frees issue slots for the softmax. The v2 classes (lazy) have the same wait.
+
+Fix: one more barrier, `d_bar`, which the MMA warp commits after the last PV (a single phase per CTA); the epilogue
+waits on it. Prediction: the output and time unchanged; the half stub runs, and then gives the bound it was built for.
+
+### Result: the hang came with V3.9b; V3.9b reverted
+
+With both fixes the output is the same bit for bit and the time the same, and the tests pass, but the half stub still
+hangs (after 300-2400 calls). With its skipped tokens' scales set to 0 in the prologue it runs 3000 calls. A stress
+run then compared the versions: 8 shapes in turn (16 and 32 heads, 1-64 requests, 1K-64K tokens), 41 calls each
+under the profiler with L2 flushed, for 5.5 minutes:
+
+| build | calls | result |
+|---|---|---|
+| V3.7 (committed) | 194,832 | no hang |
+| V3.9 | 374,904 | no hang |
+| V3.9b | under 3,300 | hangs |
+| V3.9b with both fixes | under 3,300 (four runs) | hangs, at different shapes, 16 and 32 heads |
+| V3.9b with both fixes, every mbarrier wait replaced by a loop that gives up after 10 ms and records the barrier | about 335,000 | no wait over 10 ms |
+
+So the hang comes with V3.9b, the first tile's copy issued before the query split; the two fixed races are older and
+were not the cause. The recording build counts every CTA, so its record works; with its waits the hang does not
+happen, and the cause was not found. V3.9b is reverted (it saved 1.6-2.2 us per call). The two fixes stay: both waits
+were wrong in V3.7 and V3.9 too, only further from happening.
+
+Final build, V3.9 with the two fixes: the output the same bit for bit as V3.9 (2-4 terms, 16 and 32 heads), 107 tests
+pass, 346,696 stress calls without a hang. One process, ms:
+
+| shape | V3.9 | V3.9 with the fixes |
+|---|---|---|
+| H=16 B1 4K | 0.0161 | 0.0162 |
+| H=16 B1 64K | 0.0242 | 0.0242 |
+| H=16 B16 64K | 0.0905 | 0.0901 |
+| H=16 B64 64K | 0.2963 | 0.2934 |
+| H=128 B1 64K | 0.0420 | 0.0427 |
+| H=128 B16 / B64 64K | 0.3561 / 1.2985 | 0.3580 / 1.3027 |
+
+### The 20-warp bound: not decided
+
+The only numbers come from the half stub that hangs: H=16 B16 64K 0.0889 -> 0.0876 ms (-1.5%), B64 64K 0.2943 ->
+0.2786 (-5.3%), with stale scales on half the tokens. They do not decide the rule, and the 20-warp kernel was not
+built; its register budget (above) is the first problem.
